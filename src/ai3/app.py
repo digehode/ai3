@@ -14,6 +14,155 @@ from ai3.inspect_data import (InspectionReport, render_ascii_preview,
                               verify_pair)
 
 
+def _pass_display_name(pass_name: str, manifest: dict | None, cryptomatte_names: dict[str, list[str]] | None = None) -> str:
+    expected = (manifest or {}).get("passes_expected") or {}
+    regions = (manifest or {}).get("regions") or []
+    object_names = [str(r.get("name", "")) for r in regions if r.get("scope") == "object" and r.get("name")]
+    material_names = [str(r.get("name", "")) for r in regions if r.get("scope") == "material" and r.get("name")]
+    crypto = cryptomatte_names or {}
+
+    base = pass_name.rsplit(".", 1)[-1]
+    lower = base.lower()
+
+    def crypto_label(prefix: str, names: list[str], icon: str) -> str | None:
+        if not lower.startswith(prefix.lower()):
+            return None
+        suffix = base[len(prefix):]
+        digits = "".join(ch for ch in suffix if ch.isdigit())
+        manifest_names: list[str] = []
+        # Prefer real names from EXR cryptomatte manifest metadata.
+        for layer_key, layer_names in crypto.items():
+            layer_base = layer_key.rsplit(".", 1)[-1]
+            if layer_base.lower().startswith(prefix.lower()):
+                manifest_names = layer_names
+                break
+        if manifest_names:
+            names = manifest_names
+        if digits:
+            idx = int(digits)
+            # Crypto manifests list all names for the layer type; they aren't split per rank.
+            # Show known names on rank 00, and mark later ranks as overflow mattes.
+            if idx == 0 and names:
+                joined = ", ".join(names[:3])
+                if len(names) > 3:
+                    joined += f" +{len(names) - 3}"
+                return f"{icon}: {joined} [{pass_name}]"
+            if idx == 0:
+                return f"{icon}: Crypto {prefix.removeprefix('Crypto')} [{pass_name}]"
+            return f"{icon}: Crypto {prefix.removeprefix('Crypto')} (layer {idx}) [{pass_name}]"
+        if names:
+            joined = ", ".join(names[:3])
+            if len(names) > 3:
+                joined += f" +{len(names) - 3}"
+            return f"{icon}: {joined} [{pass_name}]"
+        return f"{icon}: {base} [{pass_name}]"
+
+    for prefix, names, icon in (
+        ("CryptoObject", object_names, "O"),
+        ("CryptoMaterial", material_names, "M"),
+        ("CryptoAsset", [], "A"),
+    ):
+        named = crypto_label(prefix, names, icon)
+        if named:
+            return named
+
+    # Manifest-named passes (beauty/depth/normal/etc.)
+    labels = {
+        "beauty": "Beauty",
+        "depth": "Depth",
+        "normal": "Normal",
+        "diffuse": "Diffuse",
+        "crypto_object": "O: Crypto Object",
+        "crypto_material": "M: Crypto Material",
+    }
+    for key, expected_name in expected.items():
+        if pass_name == expected_name or pass_name.startswith(f"{expected_name}."):
+            label = labels.get(key, key.replace("_", " ").title())
+            return f"{label} [{pass_name}]"
+
+    # Common Blender/EXR pass names.
+    pretty = {
+        "Combined": "Beauty (Combined)",
+        "Depth": "Depth",
+        "Normal": "Normal",
+        "DiffCol": "Diffuse Color",
+        "DiffDir": "Diffuse Direct",
+        "DiffInd": "Diffuse Indirect",
+        "GlossCol": "Glossy Color",
+        "GlossDir": "Glossy Direct",
+        "GlossInd": "Glossy Indirect",
+        "Emit": "Emission",
+        "Env": "Environment",
+        "Shadow": "Shadow",
+        "AO": "Ambient Occlusion",
+        "Mist": "Mist",
+        "Vector": "Vector",
+        "UV": "UV",
+        "Position": "Position",
+    }
+    if base in pretty:
+        return f"{pretty[base]} [{pass_name}]"
+    if base.startswith("Crypto"):
+        return f"Crypto: {base} [{pass_name}]"
+    return f"Pass: {base} [{pass_name}]"
+
+
+def _pass_prompts(pass_name: str, manifest: dict | None, cryptomatte_names: dict[str, list[str]] | None = None) -> list[tuple[str, str]]:
+    """Return (label, prompt) pairs associated with a pass, when available."""
+    regions = (manifest or {}).get("regions") or []
+    crypto = cryptomatte_names or {}
+    base = pass_name.rsplit(".", 1)[-1]
+    lower = base.lower()
+
+    def names_for_prefix(prefix: str, scope: str) -> list[str]:
+        manifest_names: list[str] = []
+        for layer_key, layer_names in crypto.items():
+            layer_base = layer_key.rsplit(".", 1)[-1]
+            if layer_base.lower().startswith(prefix.lower()):
+                manifest_names = layer_names
+                break
+        if manifest_names:
+            return manifest_names
+        return [str(r.get("name", "")) for r in regions if r.get("scope") == scope and r.get("name")]
+
+    scope = None
+    prefix = None
+    if lower.startswith("cryptoobject"):
+        scope = "object"
+        prefix = "CryptoObject"
+    elif lower.startswith("cryptomaterial"):
+        scope = "material"
+        prefix = "CryptoMaterial"
+    else:
+        return []
+
+    digits = "".join(ch for ch in base[len(prefix):] if ch.isdigit())
+    rank = int(digits) if digits else 0
+    names = names_for_prefix(prefix, scope)
+
+    # Crypto manifests don't map names to a specific rank layer; only rank 00 gets prompts.
+    # Rank > 0 is shown as overflow to avoid implying a wrong name->layer mapping.
+    if rank > 0:
+        return []
+
+    prompts_by_name: dict[str, str] = {}
+    for region in regions:
+        if region.get("scope") != scope:
+            continue
+        name = str(region.get("name", "")).strip()
+        prompt = str(region.get("gen_prompt") or region.get("prompt") or "").strip()
+        if name and prompt:
+            prompts_by_name[name] = prompt
+
+    # Preserve cryptomatte manifest order so key colors match the preview.
+    prompts: list[tuple[str, str]] = []
+    for name in names:
+        prompt = prompts_by_name.get(name)
+        if prompt:
+            prompts.append((name, prompt))
+    return prompts
+
+
 class FilePickerScreen(Screen):
     BINDINGS = [
         Binding("enter", "inspect_selected", "Inspect Pair", priority=True),
@@ -100,10 +249,11 @@ class InspectorScreen(Screen):
     def __init__(self, report: InspectionReport) -> None:
         super().__init__()
         self.report = report
+        self._current_pass: str | None = None
 
     def compose(self) -> ComposeResult:
         yield Header()
-        with TabbedContent():
+        with TabbedContent(id="inspector-tabs"):
             with TabPane("Validation & Passes", id="tab-overview"):
                 yield Label("Validation Checks", classes="section-title")
                 yield DataTable(id="checks-table")
@@ -112,8 +262,11 @@ class InspectorScreen(Screen):
             with TabPane("Manifest & Regions", id="tab-manifest"):
                 yield Static(id="manifest-view")
             with TabPane("Pass Preview", id="tab-preview"):
-                yield ListView(id="pass-select-list")
-                yield Static(id="preview-box")
+                with Horizontal(id="preview-layout"):
+                    yield ListView(id="pass-select-list")
+                    with Vertical(id="preview-pane"):
+                        yield Static(id="preview-meta")
+                        yield Static(id="preview-box")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -131,8 +284,9 @@ class InspectorScreen(Screen):
             first_arr = self.report.channels[ch_names[0]]
             finite = first_arr[np.isfinite(first_arr)]
             stats = f"{finite.min():.3g} / {finite.max():.3g}" if finite.size else "n/a"
-            passes_tbl.add_row(pass_name, ", ".join(ch_names), stats)
-            pass_list.append(ListItem(Label(f"{pass_name} ({len(ch_names)} ch)"), name=pass_name))
+            display = _pass_display_name(pass_name, self.report.manifest, self.report.cryptomatte_names)
+            passes_tbl.add_row(display, ", ".join(ch_names), stats)
+            pass_list.append(ListItem(Label(display), name=pass_name))
 
         manifest_text = (
             json_pretty(self.report.manifest)
@@ -142,17 +296,80 @@ class InspectorScreen(Screen):
         self.query_one("#manifest-view", Static).update(manifest_text)
 
         if self.report.passes:
-            first_pass = sorted(self.report.passes.keys())[0]
-            self._show_preview(first_pass)
+            self._current_pass = sorted(self.report.passes.keys())[0]
+            self.call_after_refresh(self._refresh_preview)
+
+    def on_resize(self) -> None:
+        if self._current_pass:
+            self._refresh_preview()
+
+    def on_tabbed_content_tab_activated(self, event: TabbedContent.TabActivated) -> None:
+        if event.pane.id == "tab-preview" and self._current_pass:
+            self.call_after_refresh(self._refresh_preview)
 
     def on_list_view_highlighted(self, event: ListView.Highlighted) -> None:
         if event.list_view.id == "pass-select-list" and event.item and event.item.name:
             self._show_preview(event.item.name)
 
     def _show_preview(self, pass_name: str) -> None:
-        ch_list = self.report.passes.get(pass_name, [])
-        art = render_ascii_preview(ch_list, self.report.channels)
-        self.query_one("#preview-box", Static).update(art)
+        self._current_pass = pass_name
+        self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        if not self._current_pass:
+            return
+        preview = self.query_one("#preview-box", Static)
+        meta = self.query_one("#preview-meta", Static)
+        width = max(8, preview.content_size.width or preview.size.width - 2)
+        # Reserve one line for the preview header rendered by the renderer.
+        height = max(4, (preview.content_size.height or preview.size.height - 2) - 1)
+        ch_list = self.report.passes.get(self._current_pass, [])
+        art = render_ascii_preview(
+            ch_list,
+            self.report.channels,
+            width=width,
+            height=height,
+            pass_name=self._current_pass,
+            cryptomatte_manifests=self.report.cryptomatte_manifests,
+        )
+        preview.update(art)
+
+        prompt_meta = self._prompt_lines(self._current_pass)
+        if prompt_meta:
+            meta.update(prompt_meta)
+            meta.styles.display = "block"
+        else:
+            meta.update("")
+            meta.styles.display = "none"
+
+    def _prompt_lines(self, pass_name: str):
+        prompts = _pass_prompts(pass_name, self.report.manifest, self.report.cryptomatte_names)
+        if not prompts:
+            return None
+        from rich.text import Text
+
+        # Match palette used by inspect_data cryptomatte preview.
+        palette = [
+            (230, 90, 90),
+            (90, 180, 255),
+            (120, 220, 120),
+            (255, 200, 90),
+            (200, 130, 255),
+            (90, 230, 210),
+        ]
+        out = Text("Prompts:\n", style="bold")
+        for i, (name, prompt) in enumerate(prompts):
+            text = " ".join(prompt.split())
+            max_len = 180
+            if len(text) > max_len:
+                text = text[: max_len - 3].rstrip() + "..."
+            r, g, b = palette[i % len(palette)]
+            out.append("■ ", style=f"rgb({r},{g},{b})")
+            out.append(f"{name}: ", style="bold")
+            out.append(text)
+            if i != len(prompts) - 1:
+                out.append("\n")
+        return out
 
 
 def json_pretty(data: dict) -> str:
@@ -180,10 +397,37 @@ class VerifierApp(App):
         padding: 1 2;
         background: $panel;
     }
-    #preview-box {
+    #preview-layout {
+        height: 1fr;
+    }
+    #pass-select-list {
+        width: 32;
+        min-width: 24;
+        height: 1fr;
         margin-top: 1;
-        padding: 1;
+        border: round $accent;
+    }
+    #preview-pane {
+        width: 1fr;
+        height: 1fr;
+    }
+    #preview-meta {
+        margin-top: 1;
+        padding: 0 1;
+        border: round $secondary;
+        color: $text-muted;
+        height: auto;
+        max-height: 8;
+        overflow: auto;
+        display: none;
+    }
+    #preview-box {
+        width: 1fr;
+        height: 1fr;
+        margin-top: 1;
+        padding: 0 1;
         border: round $primary;
+        overflow: hidden;
     }
     """
 
