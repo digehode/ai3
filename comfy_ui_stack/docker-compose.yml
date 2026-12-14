@@ -1,0 +1,45 @@
+services:
+  comfyui:
+    image: yanwk/comfyui-boot:cu126-slim
+    container_name: comfyui-ai3
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8188:8188"
+    volumes:
+      - ./models:/root/ComfyUI/models
+      - ./custom_nodes:/root/ComfyUI/custom_nodes
+      - ./input:/root/ComfyUI/input
+      - ./output:/root/ComfyUI/output
+      - /mnt/c/Users/digeh/Desktop/gen_poc_export:/workspace/blender_export:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+# services:
+#   comfyui:
+#     image: ghcr.io/lecode-official/comfyui-docker:latest
+#     container_name: comfyui-ai3
+#     restart: unless-stopped
+#     ports:
+#       - "127.0.0.1:8188:8188"
+#     environment:
+#       - USER_ID=1000
+#       - GROUP_ID=1000
+#     volumes:
+#       - ./models:/opt/comfyui/models
+#       - ./custom_nodes:/opt/comfyui/custom_nodes
+#       - ./input:/opt/comfyui/input
+#       - ./output:/opt/comfyui/output
+#       - /mnt/c/Users/digeh/Desktop/gen_poc_export:/workspace/blender_export:ro
+#     deploy:
+#       resources:
+#         reservations:
+#           devices:
+#             - driver: nvidia
+#               count: all
+#               capabilities: [gpu]
+              

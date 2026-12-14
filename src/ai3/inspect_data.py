@@ -391,7 +391,8 @@ def _render_cryptomatte_preview(
         legend.append((f"ID 0x{hid:08x}", color))
 
     out = Text()
-    out.append(f"Preview ({layer_name}/{id_channel_name.rsplit('.',1)[-1]} cryptomatte IDs, {target_w}x{target_h} chars)\n", style="bold")
+    out.append(f"{pass_name}  ", style="bold")
+    out.append(f"{src_w}x{src_h}px  {id_arr.dtype}  cryptomatte IDs  preview {target_w}x{target_h} chars\n", style="dim")
     if legend:
         out.append("Key: ")
         for idx, (name, color) in enumerate(legend):
@@ -400,6 +401,8 @@ def _render_cryptomatte_preview(
             if idx != len(legend) - 1:
                 out.append("  ")
         out.append("\n")
+    else:
+        out.append("Key: (no IDs in this rank)\n", style="dim")
 
     def color_for(v: int) -> tuple[int, int, int]:
         if v == 0:
@@ -457,9 +460,11 @@ def render_ascii_preview(
     target_w, target_h = _fit_size(src_w, src_h, width, height, cell_aspect=cell_aspect)
     pixel_h = target_h * 2  # half-block: two vertical samples per character cell
 
-    header = f"Preview ({primary}, p2={lo:.3g}, p98={hi:.3g}, {target_w}x{target_h} chars)"
+    kind = "RGB" if rgb_names else "Luma"
     out = Text()
-    out.append(header + "\n", style="bold")
+    out.append(f"{pass_name or primary}  ", style="bold")
+    out.append(f"{src_w}x{src_h}px  {primary_arr.dtype}  {kind}  p2={lo:.3g} p98={hi:.3g}  preview {target_w}x{target_h} chars\n", style="dim")
+    out.append("Key: (n/a)\n", style="dim")
 
     if rgb_names:
         rgb_norms: list[np.ndarray] = []

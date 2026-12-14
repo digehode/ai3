@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -7,11 +8,12 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import Screen
-from textual.widgets import (DataTable, Footer, Header, Label, ListItem,
-                             ListView, Static, TabbedContent, TabPane)
+from textual.widgets import (Button, DataTable, Footer, Header, Label, ListItem,
+                             ListView, RichLog, Static, TabbedContent, TabPane)
 
 from ai3.inspect_data import (InspectionReport, render_ascii_preview,
                               verify_pair)
+from ai3.stage_map_guided import stage_map_guided_test
 
 
 def _pass_display_name(pass_name: str, manifest: dict | None, cryptomatte_names: dict[str, list[str]] | None = None) -> str:
@@ -267,6 +269,11 @@ class InspectorScreen(Screen):
                     with Vertical(id="preview-pane"):
                         yield Static(id="preview-meta")
                         yield Static(id="preview-box")
+            with TabPane("Export & AI", id="tab-export-ai"):
+                yield Label("Map-Guided Stage Export", classes="section-title")
+                yield Static(id="stage-output-dir")
+                yield Button("Run Map-Guided Stage", id="run-map-guided-stage", variant="primary")
+                yield RichLog(id="stage-log", wrap=True, highlight=False, markup=False)
         yield Footer()
 
     def on_mount(self) -> None:
@@ -295,9 +302,92 @@ class InspectorScreen(Screen):
         )
         self.query_one("#manifest-view", Static).update(manifest_text)
 
+        self._configure_export_tab()
+
         if self.report.passes:
             self._current_pass = sorted(self.report.passes.keys())[0]
             self.call_after_refresh(self._refresh_preview)
+
+    def _default_stage_output_dir(self) -> Path:
+        env = os.environ.get("AI3_STAGE_DIR")
+        if env:
+            return Path(env).expanduser()
+        return self.report.exr_path.parent / "staged_exports"
+
+    def _configure_export_tab(self) -> None:
+        out_dir = self._default_stage_output_dir()
+        self.query_one("#stage-output-dir", Static).update(
+            f"Output dir: {out_dir}\nEXR: {self.report.exr_path}\nManifest: {self.report.manifest_path}"
+        )
+        log = self.query_one("#stage-log", RichLog)
+        log.clear()
+        log.write("Ready. Click 'Run Map-Guided Stage' to extract maps and generate prompt.txt.")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "run-map-guided-stage":
+            self.run_worker(self._run_map_guided_stage, exclusive=True, thread=True)
+
+    def _run_map_guided_stage(self) -> None:
+        import json
+
+        log = self.query_one("#stage-log", RichLog)
+        out_dir = self._default_stage_output_dir()
+        self.app.call_from_thread(log.write, f"Starting map-guided stage export to: {out_dir}")
+        try:
+            run_dir = stage_map_guided_test(self.report, output_dir=out_dir)
+            summary_path = run_dir / "stage_summary.json"
+            prompt_path = run_dir / "prompt.txt"
+            self.app.call_from_thread(log.write, f"Done. Staging dir: {run_dir}")
+            self.app.call_from_thread(log.write, f"Prompt: {prompt_path}")
+            if summary_path.exists():
+                summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                for note in summary.get("notes", []):
+                    self.app.call_from_thread(log.write, f"- {note}")
+
+                grid = summary.get("grid", {}) or {}
+                grid_file = summary.get("grid_reference")
+                if grid_file:
+                    self.app.call_from_thread(log.write, f"- grid reference: {run_dir / grid_file}")
+                else:
+                    self.app.call_from_thread(log.write, "- grid reference: (not generated)")
+                if grid:
+                    self.app.call_from_thread(
+                        log.write,
+                        f"- grid dimensions: {grid.get('rows')} rows x {grid.get('cols')} cols (cell {grid.get('cell_width')}x{grid.get('cell_height')} px)",
+                    )
+                    for cell in grid.get("cells", []):
+                        row = cell.get("row")
+                        col = cell.get("col")
+                        kind = cell.get("kind")
+                        label = cell.get("region_name") or cell.get("label")
+                        present = cell.get("present")
+                        status = "ok" if present else "empty/missing"
+                        self.app.call_from_thread(log.write, f"  - Row {row}, Column {col}: {kind} '{label}' [{status}]")
+
+                maps = summary.get("maps", {})
+                for key in ("beauty.png", "depth.png", "normal.png"):
+                    val = maps.get(key)
+                    if val:
+                        self.app.call_from_thread(log.write, f"- map: {key} -> {run_dir / val}")
+                    else:
+                        self.app.call_from_thread(log.write, f"- map missing: {key}")
+
+                masks = summary.get("masks", [])
+                for rec in masks:
+                    fname = rec.get("filename")
+                    name = rec.get("name")
+                    scope = rec.get("scope")
+                    cov = rec.get("coverage_pixels", 0)
+                    if fname:
+                        self.app.call_from_thread(log.write, f"- mask: {name} ({scope}) -> {run_dir / fname} (coverage_pixels={cov})")
+                    else:
+                        self.app.call_from_thread(log.write, f"- mask missing: {name} ({scope})")
+                    if rec.get("warning") == "zero_coverage":
+                        self.app.call_from_thread(log.write, f"  WARNING: zero coverage for '{name}' ({scope})")
+            else:
+                self.app.call_from_thread(log.write, "Warning: stage_summary.json was not created.")
+        except Exception as exc:
+            self.app.call_from_thread(log.write, f"ERROR: {exc}")
 
     def on_resize(self) -> None:
         if self._current_pass:
@@ -321,8 +411,8 @@ class InspectorScreen(Screen):
         preview = self.query_one("#preview-box", Static)
         meta = self.query_one("#preview-meta", Static)
         width = max(8, preview.content_size.width or preview.size.width - 2)
-        # Reserve one line for the preview header rendered by the renderer.
-        height = max(4, (preview.content_size.height or preview.size.height - 2) - 1)
+        # Reserve lines for preview header/key rendered by the renderer.
+        height = max(4, (preview.content_size.height or preview.size.height - 2) - 2)
         ch_list = self.report.passes.get(self._current_pass, [])
         art = render_ascii_preview(
             ch_list,
@@ -334,20 +424,12 @@ class InspectorScreen(Screen):
         )
         preview.update(art)
 
-        prompt_meta = self._prompt_lines(self._current_pass)
-        if prompt_meta:
-            meta.update(prompt_meta)
-            meta.styles.display = "block"
-        else:
-            meta.update("")
-            meta.styles.display = "none"
+        meta.update(self._prompt_lines(self._current_pass))
 
     def _prompt_lines(self, pass_name: str):
-        prompts = _pass_prompts(pass_name, self.report.manifest, self.report.cryptomatte_names)
-        if not prompts:
-            return None
         from rich.text import Text
 
+        prompts = _pass_prompts(pass_name, self.report.manifest, self.report.cryptomatte_names)
         # Match palette used by inspect_data cryptomatte preview.
         palette = [
             (230, 90, 90),
@@ -357,7 +439,13 @@ class InspectorScreen(Screen):
             (200, 130, 255),
             (90, 230, 210),
         ]
-        out = Text("Prompts:\n", style="bold")
+        out = Text()
+        out.append("Prompts", style="bold")
+        out.append("  (gen_prompt / prompt from manifest)\n", style="dim")
+        if not prompts:
+            out.append("No prompts for this pass.", style="dim")
+            return out
+
         for i, (name, prompt) in enumerate(prompts):
             text = " ".join(prompt.split())
             max_len = 180
@@ -416,10 +504,10 @@ class VerifierApp(App):
         padding: 0 1;
         border: round $secondary;
         color: $text-muted;
-        height: auto;
-        max-height: 8;
+        height: 6;
+        min-height: 6;
+        max-height: 6;
         overflow: auto;
-        display: none;
     }
     #preview-box {
         width: 1fr;
@@ -428,6 +516,21 @@ class VerifierApp(App):
         padding: 0 1;
         border: round $primary;
         overflow: hidden;
+    }
+    #stage-output-dir {
+        margin: 1 0;
+        padding: 1;
+        border: round $secondary;
+    }
+    #run-map-guided-stage {
+        margin: 0 0 1 0;
+        width: 32;
+    }
+    #stage-log {
+        height: 1fr;
+        min-height: 10;
+        border: round $primary;
+        padding: 0 1;
     }
     """
 

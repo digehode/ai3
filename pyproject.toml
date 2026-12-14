@@ -10,6 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
     "numpy>=2.5.5",
     "openexr>=3.5.5",
+    "pillow>=13.0.0",
     "textual>=8.2.8",
 ]
 
